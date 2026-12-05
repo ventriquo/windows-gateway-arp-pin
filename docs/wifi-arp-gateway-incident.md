@@ -29,7 +29,7 @@ The RE305 is operating as a bridge/repeater, so it forwards this conflict to the
 
 ### Using the utility
 
-Open the included `WifiGatewayPin-physical-*.exe` as administrator (the package uses a timestamped filename). The app asks Windows for hardware network adapters and excludes Npcap, QoS, WFP, WAN Miniport, Tailscale, and other virtual/filter interfaces. Disconnected physical Ethernet adapters remain available in the dropdown. Choose `Wi-Fi 2`, `Ethernet`, or another interface, then confirm the gateway IP and MAC.
+Open `WindowsGatewayArpPin.exe` as administrator. Use v1.0.2 or newer; earlier versions could report that a pin was released without actually deleting it. The app asks Windows for hardware network adapters and excludes virtual/filter interfaces. Disconnected physical Ethernet adapters remain available in the dropdown. Choose `Wi-Fi 2`, `Ethernet`, or another interface, then confirm the gateway IP and MAC.
 
 At startup, and when **Refresh status** is pressed, the app checks the neighbor entry for the selected interface and gateway. It reports whether the mapping is `Permanent` (pinned), dynamic, or absent. **Pin MAC** applies the mapping; **Release** removes it. When the selected gateway is already permanently mapped to the configured MAC, **Pin MAC** is disabled because no change is needed. If a permanent entry points to a different MAC, the button remains enabled and the status calls out the mismatch.
 
@@ -61,9 +61,20 @@ Remove-NetNeighbor -InterfaceAlias "Wi-Fi 2" -IPAddress 192.168.1.1 -Confirm:$fa
 
 After removal, Windows will learn the gateway MAC dynamically again.
 
+The app uses persistent storage for its pin. To explicitly remove both the saved setting and active mapping, run these commands as administrator:
+
+```powershell
+netsh interface ipv4 delete neighbors name="Wi-Fi 2" address=192.168.1.1 store=persistent
+netsh interface ipv4 delete neighbors name="Wi-Fi 2" address=192.168.1.1 store=active
+netsh interface ipv4 show neighbors interface="Wi-Fi 2" address=192.168.1.1 store=persistent
+netsh interface ipv4 show neighbors interface="Wi-Fi 2" address=192.168.1.1 store=active
+```
+
+Release is verified when there is no saved entry and no permanent active entry. An active dynamic entry with the same MAC is normal. Version 1.0.2 checks both stores before reporting success.
+
 ## Persistence and limitations
 
-`State Permanent` prevents normal ARP aging on this laptop. It is not a permanent repair of the dorm network. Windows may remove the entry after a reboot, adapter reset, driver change, network reset, or profile change, so verify it with `Get-NetNeighbor` when needed.
+`State Permanent` prevents normal ARP aging on this laptop. A saved pin made by the app can also survive a reboot. It is not a permanent repair of the dorm network. Closing the app does not release it; remove both saved and active entries before moving to another network that uses the same gateway IP.
 
 The entry is tied to the address `192.168.1.1` and the `Wi-Fi 2` interface. It is safe when using this dorm network with the FiberHome at that address, but it can be wrong on another network.
 

@@ -54,7 +54,7 @@ In the original incident that motivated this project:
 
 The adapter list is populated from Windows `Get-NetAdapter` metadata and excludes virtual and filter adapters such as Npcap, WAN Miniport, Tailscale, QoS, and WFP interfaces. The dropdown shows the exact Windows adapter alias, for example `Wi-Fi 2 (Up)`. `Wi-Fi 2` is already the complete alias used by `netsh`; shortening it to `Wi-Fi` would not be reliable.
 
-When the correct permanent mapping already exists, **Pin MAC** is disabled. **Release** removes the entry and lets Windows learn the gateway dynamically again.
+When the correct permanent mapping already exists, **Pin MAC** is disabled. **Release** removes the saved and active entries, reads both stores back, and reports success only after verifying that no pin remains. A dynamic entry with the same MAC can reappear through normal ARP learning; that does not mean it is still pinned.
 
 The app performs the equivalent of the following commands. Replace the example interface, gateway, and MAC with values from your own network:
 
@@ -71,7 +71,16 @@ The mapping is tied to the selected adapter and IP address. Release it before us
 Remove-NetNeighbor -InterfaceAlias "Wi-Fi 2" -IPAddress 192.168.1.1 -Confirm:$false
 ```
 
-The app's **Release** button runs the same command. A permanent mapping can become wrong after moving to another network, changing routers, resetting an adapter, or changing the gateway address.
+The app's **Release** button removes the entry from both Windows stores. To do the same explicitly from an administrator terminal, use the following commands with your adapter and gateway:
+
+```powershell
+netsh interface ipv4 delete neighbors name="Wi-Fi 2" address=192.168.1.1 store=persistent
+netsh interface ipv4 delete neighbors name="Wi-Fi 2" address=192.168.1.1 store=active
+netsh interface ipv4 show neighbors interface="Wi-Fi 2" address=192.168.1.1 store=persistent
+netsh interface ipv4 show neighbors interface="Wi-Fi 2" address=192.168.1.1 store=active
+```
+
+The persistent query should have no entry, and the active query should have no **Permanent** entry. Use v1.0.2 or newer: earlier releases used an invalid deletion argument and could incorrectly report that the entry was released.
 
 ## Proper network-side fix
 
@@ -82,7 +91,7 @@ The network administrator should find the second device claiming the gateway IP 
 - Windows administrator permission is required.
 - The pinned MAC must be verified. Guessing can block Internet access.
 - The workaround affects only this Windows computer and selected interface.
-- A reboot, adapter reset, network reset, driver change, or profile change may remove the entry.
+- The app saves the pin persistently, so it can survive a restart. Closing the app does not undo it; use **Release** before changing networks.
 - Ethernet works the same way as Wi-Fi if it has the same duplicate-gateway problem; select the physical Ethernet adapter.
 - This tool does not hide traffic, bypass network access controls, or fix weak Wi-Fi signal.
 
@@ -99,6 +108,12 @@ dotnet publish -c Release -r win-x64 --self-contained true `
 ```
 
 The project uses WinForms, `netsh`, and the built-in PowerShell `Get-NetAdapter` cmdlet. It has no third-party runtime dependency.
+
+Run the neighbor-operation regression tests without administrator permission or network changes:
+
+```powershell
+dotnet run --project tests/NeighborService.Tests.csproj -c Release
+```
 
 ## Related searches
 

@@ -7,5 +7,9 @@
     <Nullable>enable</Nullable>
     <RootNamespace>WifiGatewayPin</RootNamespace>
     <ApplicationManifest>app.manifest</ApplicationManifest>
+    <Version>1.0.2</Version>
   </PropertyGroup>
+  <ItemGroup>
+    <Compile Remove="tests/**/*.cs" />
+  </ItemGroup>
 </Project>

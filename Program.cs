@@ -22,12 +22,6 @@ internal sealed class AppSettings
     public string GatewayMac { get; set; } = "90-55-DE-42-83-40";
 }
 
-internal sealed class CommandResult
-{
-    public int ExitCode { get; init; }
-    public string Output { get; init; } = string.Empty;
-}
-
 internal sealed class AdapterChoice
 {
     public string Name { get; init; } = string.Empty;
@@ -37,15 +31,6 @@ internal sealed class AdapterChoice
 
     // Keep the exact Windows alias visible; this is the value used by netsh.
     public override string ToString() => $"{Name} ({StatusText})";
-}
-
-internal sealed class NeighborStatus
-{
-    public bool Exists { get; init; }
-    public string IpAddress { get; init; } = string.Empty;
-    public string MacAddress { get; init; } = string.Empty;
-    public string State { get; init; } = string.Empty;
-    public bool IsPermanent => State.Equals("Permanent", StringComparison.OrdinalIgnoreCase);
 }
 
 internal sealed class MainForm : Form
@@ -60,7 +45,10 @@ internal sealed class MainForm : Form
     private readonly Label statusLabel = new();
     private readonly Button pinButton = new();
     private readonly Button releaseButton = new();
-    private NeighborStatus? currentNeighbor;
+    private NeighborSnapshot? currentNeighbor;
+    private readonly NeighborService neighbors = new(RunNetsh);
+    private readonly System.Windows.Forms.Timer statusRefreshTimer = new() { Interval = 300 };
+    private bool ready;
     private readonly string settingsPath = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
         "WifiGatewayPin",
@@ -68,7 +56,7 @@ internal sealed class MainForm : Form
 
     public MainForm()
     {
-        Text = "Gateway ARP Pin";
+        Text = "Gateway ARP Pin v" + Application.ProductVersion.Split('+')[0];
         StartPosition = FormStartPosition.CenterScreen;
         FormBorderStyle = FormBorderStyle.FixedDialog;
         MaximizeBox = false;
@@ -234,14 +222,20 @@ internal sealed class MainForm : Form
         root.SetColumnSpan(statusGroup, 2);
 
         Controls.Add(root);
-        interfaceBox.SelectedIndexChanged += (_, _) => RefreshNeighborStatus();
-        interfaceBox.TextChanged += (_, _) => { currentNeighbor = null; UpdateButtonStates(); };
-        gatewayBox.TextChanged += (_, _) => { currentNeighbor = null; UpdateButtonStates(); };
-        gatewayBox.Validated += (_, _) => RefreshNeighborStatus();
-        macBox.TextChanged += (_, _) => UpdateButtonStates();
+        interfaceBox.SelectedIndexChanged += (_, _) => QueueStatusRefresh();
+        interfaceBox.TextChanged += (_, _) => QueueStatusRefresh();
+        gatewayBox.TextChanged += (_, _) => QueueStatusRefresh();
+        macBox.TextChanged += (_, _) =>
+        {
+            UpdateButtonStates();
+            if (ready && currentNeighbor is not null)
+                SetStatus(DescribeNeighbor(currentNeighbor, GetConfiguredMac()), false);
+        };
+        statusRefreshTimer.Tick += (_, _) => RefreshNeighborStatus();
+        FormClosed += (_, _) => statusRefreshTimer.Dispose();
         RefreshAdapters();
         LoadSettings();
-        Shown += (_, _) => RefreshNeighborStatus();
+        Shown += (_, _) => { ready = true; RefreshNeighborStatus(); };
     }
 
     private static void AddField(TableLayoutPanel root, string labelText, Control control, int row)
@@ -408,17 +402,22 @@ internal sealed class MainForm : Form
         {
             InterfaceName = CurrentInterfaceName,
             GatewayAddress = gatewayBox.Text.Trim(),
-            GatewayMac = NormalizeMac(macBox.Text)
+            GatewayMac = GetConfiguredMac() ?? macBox.Text.Trim()
         };
         File.WriteAllText(settingsPath, JsonSerializer.Serialize(settings, new JsonSerializerOptions { WriteIndented = true }));
     }
 
-    private bool ValidateFields(out string normalizedMac)
+    private bool IsValidTarget =>
+        !string.IsNullOrWhiteSpace(CurrentInterfaceName) &&
+        !CurrentInterfaceName.Contains('"') &&
+        System.Net.IPAddress.TryParse(gatewayBox.Text.Trim(), out var gateway) &&
+        gateway.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork;
+
+    private bool ValidateTarget()
     {
-        normalizedMac = string.Empty;
         if (string.IsNullOrWhiteSpace(CurrentInterfaceName) || CurrentInterfaceName.Contains('"'))
         {
-            SetStatus("Enter a valid Wi-Fi interface name.", true);
+            SetStatus("Enter a valid network interface name.", true);
             return false;
         }
 
@@ -427,6 +426,16 @@ internal sealed class MainForm : Form
             SetStatus("Enter a valid IPv4 gateway address.", true);
             return false;
         }
+
+        gatewayBox.Text = gateway.ToString();
+        return true;
+    }
+
+    private bool ValidateFields(out string normalizedMac)
+    {
+        normalizedMac = string.Empty;
+        if (!ValidateTarget())
+            return false;
 
         if (!MacPattern.IsMatch(macBox.Text.Trim()))
         {
@@ -441,29 +450,16 @@ internal sealed class MainForm : Form
 
     private void PinMac()
     {
+        statusRefreshTimer.Stop();
         if (!ValidateFields(out var mac))
             return;
 
         try
         {
             SaveSettings();
-            RunNetsh("interface", "ipv4", "delete", "neighbors", $"interface={CurrentInterfaceName}", $"address={gatewayBox.Text.Trim()}");
-            var add = RunNetsh(
-                "interface", "ipv4", "add", "neighbors",
-                $"interface={CurrentInterfaceName}",
-                $"address={gatewayBox.Text.Trim()}",
-                $"neighbor={mac}",
-                "store=persistent");
-
-            if (add.ExitCode != 0)
-            {
-                SetStatus("Pin failed: " + add.Output.Trim(), true);
-                return;
-            }
-
-            var check = RunNetsh("interface", "ipv4", "show", "neighbors", $"interface={CurrentInterfaceName}", $"address={gatewayBox.Text.Trim()}");
-            currentNeighbor = ParseNeighbor(check.Output);
-            SetStatus("Pinned successfully. " + DescribeNeighbor(currentNeighbor, mac), false);
+            var result = neighbors.Pin(CurrentInterfaceName, gatewayBox.Text.Trim(), mac);
+            currentNeighbor = result.Snapshot;
+            SetStatus(result.Message, !result.Success);
             UpdateButtonStates();
         }
         catch (Exception ex)
@@ -475,15 +471,16 @@ internal sealed class MainForm : Form
 
     private void ReleaseMac()
     {
-        if (!ValidateFields(out _))
+        statusRefreshTimer.Stop();
+        if (!ValidateTarget())
             return;
 
         try
         {
             SaveSettings();
-            var result = RunNetsh("interface", "ipv4", "delete", "neighbors", $"interface={CurrentInterfaceName}", $"address={gatewayBox.Text.Trim()}");
-            currentNeighbor = null;
-            SetStatus(result.ExitCode == 0 ? "Released. Windows can learn the gateway MAC dynamically again." : "Release requested. The entry may already be absent.", false);
+            var result = neighbors.Release(CurrentInterfaceName, gatewayBox.Text.Trim());
+            currentNeighbor = result.Snapshot;
+            SetStatus(result.Message, !result.Success);
             UpdateButtonStates();
         }
         catch (Exception ex)
@@ -495,7 +492,8 @@ internal sealed class MainForm : Form
 
     private void RefreshNeighborStatus()
     {
-        if (string.IsNullOrWhiteSpace(CurrentInterfaceName) || string.IsNullOrWhiteSpace(gatewayBox.Text))
+        statusRefreshTimer.Stop();
+        if (!IsValidTarget)
         {
             currentNeighbor = null;
             UpdateButtonStates();
@@ -505,9 +503,8 @@ internal sealed class MainForm : Form
 
         try
         {
-            var result = RunNetsh("interface", "ipv4", "show", "neighbors", $"interface={CurrentInterfaceName}", $"address={gatewayBox.Text.Trim()}");
-            currentNeighbor = result.ExitCode == 0 ? ParseNeighbor(result.Output) : null;
-            SetStatus(result.ExitCode == 0 ? DescribeNeighbor(currentNeighbor, GetConfiguredMac()) : result.Output.Trim(), result.ExitCode != 0);
+            currentNeighbor = neighbors.Read(CurrentInterfaceName, gatewayBox.Text.Trim());
+            SetStatus(DescribeNeighbor(currentNeighbor, GetConfiguredMac()), false);
             UpdateButtonStates();
         }
         catch (Exception ex)
@@ -521,9 +518,18 @@ internal sealed class MainForm : Form
     private void UpdateButtonStates()
     {
         var configuredMac = GetConfiguredMac();
-        pinButton.Enabled = configuredMac is not null &&
-            !(currentNeighbor?.IsPermanent == true && currentNeighbor.MacAddress.Equals(configuredMac, StringComparison.OrdinalIgnoreCase));
-        releaseButton.Enabled = currentNeighbor?.Exists == true;
+        pinButton.Enabled = IsValidTarget && configuredMac is not null && currentNeighbor?.IsPinnedTo(configuredMac) != true;
+        releaseButton.Enabled = IsValidTarget && currentNeighbor?.HasPin != false;
+    }
+
+    private void QueueStatusRefresh()
+    {
+        currentNeighbor = null;
+        UpdateButtonStates();
+        if (!ready)
+            return;
+        statusRefreshTimer.Stop();
+        statusRefreshTimer.Start();
     }
 
     private string? GetConfiguredMac()
@@ -531,32 +537,23 @@ internal sealed class MainForm : Form
         return MacPattern.IsMatch(macBox.Text.Trim()) ? NormalizeMac(macBox.Text) : null;
     }
 
-    private static NeighborStatus ParseNeighbor(string output)
+    private static string DescribeNeighbor(NeighborSnapshot snapshot, string? configuredMac)
     {
-        var match = Regex.Match(output, @"(?im)^\s*(?<ip>\d{1,3}(?:\.\d{1,3}){3})\s+(?<mac>[0-9a-f]{2}(?:-[0-9a-f]{2}){5})\s+(?<type>\w+)\s*$");
-        if (!match.Success)
-            return new NeighborStatus();
-
-        return new NeighborStatus
+        if (snapshot.HasPin)
         {
-            Exists = true,
-            IpAddress = match.Groups["ip"].Value,
-            MacAddress = match.Groups["mac"].Value.ToUpperInvariant(),
-            State = match.Groups["type"].Value
-        };
-    }
+            var pin = snapshot.Active.IsPermanent ? snapshot.Active : snapshot.Persistent;
+            if (configuredMac is not null && snapshot.IsPinnedTo(configuredMac))
+                return $"Pinned: {pin.IpAddress} -> {pin.MacAddress} (Permanent).";
 
-    private static string DescribeNeighbor(NeighborStatus? neighbor, string? configuredMac)
-    {
-        if (neighbor is not { Exists: true })
-            return "Not pinned: no neighbor entry is currently present.";
+            var mismatch = configuredMac is not null &&
+                (pin.MacAddress != configuredMac || snapshot.Persistent.Exists && snapshot.Persistent.MacAddress != configuredMac);
+            return $"Permanent mapping found: {pin.IpAddress} -> {pin.MacAddress}. " +
+                (mismatch ? "The active or saved MAC differs from the configured MAC." : "A saved mapping is still present.");
+        }
 
-        if (neighbor.IsPermanent && configuredMac is not null && neighbor.MacAddress.Equals(configuredMac, StringComparison.OrdinalIgnoreCase))
-            return $"Pinned: {neighbor.IpAddress} -> {neighbor.MacAddress} (Permanent).";
-
-        return neighbor.IsPermanent
-            ? $"Permanent mapping found: {neighbor.IpAddress} -> {neighbor.MacAddress}. It differs from the configured MAC."
-            : $"Not pinned: {neighbor.IpAddress} -> {neighbor.MacAddress} ({neighbor.State}, dynamic).";
+        return snapshot.Active.Exists
+            ? $"Not pinned: {snapshot.Active.IpAddress} -> {snapshot.Active.MacAddress} ({snapshot.Active.State}, dynamic). No saved mapping."
+            : "Not pinned: no active or saved neighbor entry is present.";
     }
 
     private static CommandResult RunNetsh(params string[] args)
